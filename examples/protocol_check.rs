@@ -178,6 +178,22 @@ fn main() {
         r#"{"return":99}"#,
     );
 
+    // The sync was answered, so the shutdown line before it has been handled:
+    // it must have reached the switch-off step.
     agent.child.kill().ok();
+    let mut log = String::new();
+    agent
+        .child
+        .stderr
+        .take()
+        .expect("stderr is piped")
+        .read_to_string(&mut log)
+        .expect("read recguest's stderr");
+    agent.child.wait().ok();
+    assert!(
+        log.contains("recguest: dry run, not powering off"),
+        "guest-shutdown did not reach the switch-off step: {log:?}"
+    );
+    println!("ok: guest-shutdown (dry run) reaches the switch-off step");
     println!("protocol check PASSED");
 }
