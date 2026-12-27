@@ -1,6 +1,6 @@
 [package]
 name = "recguest"
-version.workspace = true
+version = "0.3.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,6 @@ name = "recguest"
 path = "src/main.rs"
 
 [dependencies]
-libc = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

@@ -38,19 +38,23 @@ impl Agent {
             .to_str()
             .unwrap()
             .to_string();
+        // Raw mode: no echo, no line editing — like the virtio port. VMIN and
+        // VTIME 0 make an idle read return 0 bytes, as the virtio port does
+        // while no host program is connected.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave_fd, &mut tio), 0);
+            libc::cfmakeraw(&mut tio);
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = 0;
+            assert_eq!(libc::tcsetattr(slave_fd, libc::TCSANOW, &tio), 0);
+        }
         let child = Command::new(binary)
             .args(["--port", &slave_path, "--dry-run-shutdown"])
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn recguest");
-        // Raw mode: no echo, no line editing — like the virtio port.
-        unsafe {
-            let mut tio: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(slave_fd, &mut tio), 0);
-            libc::cfmakeraw(&mut tio);
-            assert_eq!(libc::tcsetattr(slave_fd, libc::TCSANOW, &tio), 0);
-        }
         // The binary opens the slave itself; our copy can go.
         unsafe { libc::close(slave_fd) };
         // Nonblocking master so the reply deadline can bite.
@@ -156,8 +160,23 @@ fn main() {
     let got = agent.ask(r#"{"execute":"guest-ping"}"#);
     expect("guest-ping after refusals", &got, r#"{"return":{}}"#);
 
-    let got = agent.ask(r#"{"execute":"guest-shutdown"}"#);
-    expect("guest-shutdown (dry run)", &got, r#"{"return":{}}"#);
+    // A half-read request is dropped once a read returns 0 bytes.
+    agent.master.write_all(br#"{"execute":"#).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let got = agent.ask(r#"{"execute":"guest-ping"}"#);
+    expect("guest-ping after a half request", &got, r#"{"return":{}}"#);
+
+    // No answer to guest-shutdown: the next reply is the sync's.
+    agent
+        .master
+        .write_all(b"{\"execute\":\"guest-shutdown\"}\n")
+        .unwrap();
+    let got = agent.ask(r#"{"execute":"guest-sync","arguments":{"id":99}}"#);
+    expect(
+        "guest-shutdown (dry run) sends no answer",
+        &got,
+        r#"{"return":99}"#,
+    );
 
     agent.child.kill().ok();
     println!("protocol check PASSED");

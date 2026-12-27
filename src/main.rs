@@ -74,7 +74,8 @@ fn reply_err(class: &str, desc: &str) -> String {
 }
 
 /// One response: JSON text, whether it needs the raw 0xFF sentinel
-/// prefix (guest-sync-delimited), and whether to power off after sending.
+/// prefix (guest-sync-delimited), and whether to power off instead of
+/// answering (guest-shutdown sends no answer on success).
 struct Response {
     body: String,
     delimited: bool,
@@ -82,7 +83,7 @@ struct Response {
 }
 
 /// Handle one request line.
-fn handle(line: &str, dry_run_shutdown: bool) -> Response {
+fn handle(line: &str) -> Response {
     let plain = |body: String| Response {
         body,
         delimited: false,
@@ -114,7 +115,7 @@ fn handle(line: &str, dry_run_shutdown: bool) -> Response {
         "guest-info" => plain(reply_ok(serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "supported_commands": COMMANDS.iter().map(|name| serde_json::json!({
-                "name": name, "enabled": true, "success-response": true
+                "name": name, "enabled": true, "success-response": *name != "guest-shutdown"
             })).collect::<Vec<_>>(),
         }))),
         "guest-shutdown" => {
@@ -122,9 +123,9 @@ fn handle(line: &str, dry_run_shutdown: bool) -> Response {
             match mode {
                 // v1 powers off; a guest "reboot" mode is not offered.
                 "powerdown" | "halt" => Response {
-                    body: reply_ok(serde_json::json!({})),
+                    body: String::new(),
                     delimited: false,
-                    shutdown: !dry_run_shutdown,
+                    shutdown: true,
                 },
                 other => plain(reply_err(
                     "InvalidParameter",
@@ -136,15 +137,20 @@ fn handle(line: &str, dry_run_shutdown: bool) -> Response {
     }
 }
 
-fn poweroff() -> ! {
-    // Direct reboot-syscall poweroff: identical under systemd, OpenRC and
-    // busybox init, no init-system cooperation needed for a VM shutdown.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+/// Run the system's own `poweroff`, which stops the services before it cuts
+/// the power. systemd and `rec-power` (AcornOS) return before that is done.
+fn poweroff() -> Result<(), String> {
+    match std::process::Command::new("poweroff").status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("poweroff ended with {status}")),
+        Err(e) => Err(format!("cannot run poweroff: {e}")),
     }
-    eprintln!("recguest: poweroff syscall failed");
-    std::process::exit(1);
+}
+
+fn send(port: &mut Port, body: &str) -> std::io::Result<()> {
+    port.write_all(body.as_bytes())?;
+    port.write_all(b"\n")?;
+    port.flush()
 }
 
 fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
@@ -153,6 +159,13 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
     loop {
         let n = port.read(&mut chunk)?;
         if n == 0 {
+            // The virtio port reads 0 bytes while no host program is connected,
+            // and a write then waits until one is. A socket reads 0 at its end.
+            if matches!(port, Port::File(_)) {
+                buffer.clear();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
             return Ok(());
         }
         for &byte in &chunk[..n] {
@@ -167,16 +180,20 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
                 if line.is_empty() {
                     continue;
                 }
-                let response = handle(&line, dry_run_shutdown);
+                let response = handle(&line);
+                if response.shutdown {
+                    if dry_run_shutdown {
+                        eprintln!("recguest: dry run, not powering off");
+                    } else if let Err(e) = poweroff() {
+                        eprintln!("recguest: {e}");
+                        send(port, &reply_err("GenericError", &e))?;
+                    }
+                    continue;
+                }
                 if response.delimited {
                     port.write_all(&[0xFF])?;
                 }
-                port.write_all(response.body.as_bytes())?;
-                port.write_all(b"\n")?;
-                port.flush()?;
-                if response.shutdown {
-                    poweroff();
-                }
+                send(port, &response.body)?;
             } else {
                 buffer.push(byte);
             }
