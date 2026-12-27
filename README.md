@@ -1,43 +1,57 @@
 # recguest
 
-A QEMU guest agent in Rust for LevitateOS and AcornOS, in place of the upstream
-`qemu-guest-agent`.
+A small QEMU guest agent in Rust. It lets the host of a virtual machine ask whether the system inside is alive, and shut it down cleanly.
 
-## What it does
+LevitateOS, EmberOS and AcornOS carry it in place of `qemu-guest-agent`. It does much less on purpose: the host cannot run commands in the guest, read or write its files, or freeze its filesystems through it.
 
-It speaks the guest-agent JSON protocol over the virtio-serial port
-`/dev/virtio-ports/org.qemu.guest_agent.0`, with an allowlist of five commands:
-`guest-ping`, `guest-sync`, `guest-sync-delimited`, `guest-info` and
-`guest-shutdown`. Anything else, and malformed JSON, is refused without ending
-the loop. There is no `guest-exec` and no filesystem freeze; those would be
-separate decisions. Outside a VM (no virtio port) it exits cleanly. While no
-host program is connected to the port, it waits for one.
+## What it answers
 
-`guest-shutdown` runs the system's `poweroff` command. As the protocol has it,
-there is no answer on success; if `poweroff` fails, the answer is an error.
+recguest speaks the [QEMU guest agent protocol](https://www.qemu.org/docs/master/interop/qemu-ga-ref.html) on `/dev/virtio-ports/org.qemu.guest_agent.0`, and knows five commands:
 
-## Where it runs
+| Command | Answer |
+| --- | --- |
+| `guest-ping` | an empty answer: the system is alive |
+| `guest-sync`, `guest-sync-delimited` | the number the host sent, so both sides are in step |
+| `guest-info` | the version and these five commands |
+| `guest-shutdown` | runs the system's `poweroff`; no answer when it works, an error when it does not |
 
-The builder puts `recguest` in the system image (`distro/builder`,
-`LIVE_TOOLS`), and the desktop system starts it only when the machine has the
-virtio port: a systemd unit with that condition, or the `vm-guest-agents`
-OpenRC service. A base system carries the binary and starts nothing
-(`distro/builder/os-recipes/installed-system.rhai`, `desktop_services`).
+Everything else, and input that is not valid JSON, gets an error, and recguest goes on. It cannot restart the guest: `guest-shutdown` with the mode `reboot` is refused.
 
-## Check
+## Use
 
-Host-side protocol check (no VM needed; drives the binary over a PTY):
+On LevitateOS, EmberOS and AcornOS there is nothing to do: the service starts by itself when the machine has the guest agent port, and never on a real computer. Give the virtual machine that port in libvirt with:
 
-```sh
-cargo build -p recguest
-cargo run -p recguest --example protocol_check -- ./target/debug/recguest
+```xml
+<channel type='unix'>
+  <target type='virtio' name='org.qemu.guest_agent.0'/>
+</channel>
 ```
 
-It asserts the ping, sync, sync-delimited (raw `0xFF` sentinel) and info
-replies, that unknown commands and malformed JSON are refused, that reads of 0
-bytes neither end the agent nor keep a half-read request, and that a dry-run
-shutdown sends no answer.
+Then, on the host:
 
-Not yet checked: booting LevitateOS and AcornOS under recqemu and driving
-`guest-ping`, `guest-info` and `guest-shutdown` from the host. The design notes
-are in `docs/rec-runtime-ports.md` in the LevitateOS repository.
+```sh
+virsh qemu-agent-command <machine> '{"execute":"guest-ping"}'
+virsh shutdown <machine> --mode agent
+```
+
+By hand: `recguest [--port <path>] [--dry-run-shutdown] [--version]`. Without a port it says so and exits.
+
+## Building
+
+recguest is built inside the LevitateOS repository, with the crates it shares (Linux x86_64, Rust 1.93 or newer):
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recguest
+```
+
+The program is `target/release/recguest`. To try the protocol without a virtual machine:
+
+```sh
+cargo run -p recguest --example protocol_check -- ./target/release/recguest
+```
+
+## License
+
+MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

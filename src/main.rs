@@ -1,5 +1,5 @@
 //! recguest — a QEMU guest agent in Rust, replacing the upstream
-//! qemu-guest-agent in LevitateOS and AcornOS guests.
+//! qemu-guest-agent in LevitateOS, EmberOS and AcornOS guests.
 //!
 //! Protocol: one JSON object per line over the virtio-serial port, QMP
 //! style (`{"execute": ..., "arguments": {...}}` in, `{"return": ...}` /
