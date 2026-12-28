@@ -13,8 +13,6 @@ name = "recguest"
 path = "src/main.rs"
 
 [dependencies]
+libc = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-libc = { workspace = true }

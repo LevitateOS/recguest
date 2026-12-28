@@ -13,9 +13,13 @@
 //! Outside a VM (no port), exit cleanly.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 
 const DEFAULT_PORT: &str = "/dev/virtio-ports/org.qemu.guest_agent.0";
+const MAX_LINE_BYTES: usize = 65536;
+const BUFFER_SHRINK_THRESHOLD: usize = 4096;
+const BUFFER_BASE_CAP: usize = 256;
 const COMMANDS: &[&str] = &[
     "guest-ping",
     "guest-sync",
@@ -61,6 +65,7 @@ fn open_port(path: &str) -> std::io::Result<Port> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOCTTY)
         .open(path)?;
     Ok(Port::File(file))
 }
@@ -119,7 +124,18 @@ fn handle(line: &str) -> Response {
             })).collect::<Vec<_>>(),
         }))),
         "guest-shutdown" => {
-            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("powerdown");
+            let mode = match args.get("mode") {
+                None => "powerdown",
+                Some(v) => match v.as_str() {
+                    Some(s) => s,
+                    None => {
+                        return plain(reply_err(
+                            "InvalidParameter",
+                            "guest-shutdown \"mode\" must be a string",
+                        ));
+                    }
+                },
+            };
             match mode {
                 // v1 powers off; a guest "reboot" mode is not offered.
                 "powerdown" | "halt" => Response {
@@ -137,10 +153,19 @@ fn handle(line: &str) -> Response {
     }
 }
 
+fn poweroff_program() -> &'static str {
+    for candidate in ["/sbin/poweroff", "/usr/sbin/poweroff"] {
+        if std::path::Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "poweroff"
+}
+
 /// Run the system's own `poweroff`, which stops the services before it cuts
 /// the power. systemd and `rec-power` (AcornOS) return before that is done.
 fn poweroff() -> Result<(), String> {
-    match std::process::Command::new("poweroff").status() {
+    match std::process::Command::new(poweroff_program()).status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("poweroff ended with {status}")),
         Err(e) => Err(format!("cannot run poweroff: {e}")),
@@ -158,17 +183,30 @@ fn send(port: &mut Port, out: &mut Vec<u8>, delimited: bool, body: &str) -> std:
     port.flush()
 }
 
+fn clear_line_buf(buffer: &mut Vec<u8>) {
+    buffer.clear();
+    if buffer.capacity() > BUFFER_SHRINK_THRESHOLD {
+        buffer.shrink_to(BUFFER_BASE_CAP);
+    }
+}
+
 fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut buffer: Vec<u8> = Vec::with_capacity(BUFFER_BASE_CAP);
+    let mut too_long = false;
     let mut out: Vec<u8> = Vec::with_capacity(256);
     let mut chunk = [0u8; 4096];
     loop {
-        let n = port.read(&mut chunk)?;
+        let n = match port.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             // The virtio port reads 0 bytes while no host program is connected,
             // and a write then waits until one is. A socket reads 0 at its end.
             if matches!(port, Port::File(_)) {
-                buffer.clear();
+                clear_line_buf(&mut buffer);
+                too_long = false;
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
@@ -177,12 +215,24 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
         for &byte in &chunk[..n] {
             if byte == 0xFF {
                 // Client asks us to flush partially read input.
-                buffer.clear();
+                clear_line_buf(&mut buffer);
+                too_long = false;
                 continue;
             }
             if byte == b'\n' {
+                if too_long {
+                    too_long = false;
+                    clear_line_buf(&mut buffer);
+                    send(
+                        port,
+                        &mut out,
+                        false,
+                        &reply_err("InvalidParameter", "line too long"),
+                    )?;
+                    continue;
+                }
                 let line = String::from_utf8_lossy(&buffer).trim().to_string();
-                buffer.clear();
+                clear_line_buf(&mut buffer);
                 if line.is_empty() {
                     continue;
                 }
@@ -197,6 +247,11 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
                     continue;
                 }
                 send(port, &mut out, response.delimited, &response.body)?;
+            } else if too_long {
+                continue;
+            } else if buffer.len() >= MAX_LINE_BYTES {
+                too_long = true;
+                clear_line_buf(&mut buffer);
             } else {
                 buffer.push(byte);
             }
