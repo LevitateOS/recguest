@@ -147,14 +147,20 @@ fn poweroff() -> Result<(), String> {
     }
 }
 
-fn send(port: &mut Port, body: &str) -> std::io::Result<()> {
-    port.write_all(body.as_bytes())?;
-    port.write_all(b"\n")?;
+fn send(port: &mut Port, out: &mut Vec<u8>, delimited: bool, body: &str) -> std::io::Result<()> {
+    out.clear();
+    if delimited {
+        out.push(0xFF);
+    }
+    out.extend_from_slice(body.as_bytes());
+    out.push(b'\n');
+    port.write_all(out)?;
     port.flush()
 }
 
 fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
     let mut buffer: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(256);
     let mut chunk = [0u8; 4096];
     loop {
         let n = port.read(&mut chunk)?;
@@ -186,14 +192,11 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
                         eprintln!("recguest: dry run, not powering off");
                     } else if let Err(e) = poweroff() {
                         eprintln!("recguest: {e}");
-                        send(port, &reply_err("GenericError", &e))?;
+                        send(port, &mut out, false, &reply_err("GenericError", &e))?;
                     }
                     continue;
                 }
-                if response.delimited {
-                    port.write_all(&[0xFF])?;
-                }
-                send(port, &response.body)?;
+                send(port, &mut out, response.delimited, &response.body)?;
             } else {
                 buffer.push(byte);
             }
