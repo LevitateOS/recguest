@@ -52,6 +52,18 @@ The program is `target/release/recguest`. To try the protocol without a virtual 
 cargo run -p recguest --example protocol_check -- ./target/release/recguest
 ```
 
+## Package
+
+[recguest.rhai](recguest.rhai) is its Recipe package. There is one archive for systemd and one for OpenRC, each the installed tree. It holds `usr/share/licenses/recguest/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`, and:
+
+| In the archive | From |
+| --- | --- |
+| `usr/bin/recguest` | the program |
+| `usr/lib/systemd/system/recguest.service` (systemd) | [dist/recguest.service](dist/recguest.service) |
+| `usr/lib/udev/rules.d/60-recguest.rules` (systemd) | [dist/60-recguest.rules](dist/60-recguest.rules) |
+| `etc/init.d/vm-guest-agents`, 0755 (OpenRC) | [dist/recguest.openrc](dist/recguest.openrc) |
+| `etc/runlevels/default/vm-guest-agents` (OpenRC) | a relative link, `../../init.d/vm-guest-agents` (Recipe refuses an absolute one in an archive) |
+
 ## License
 
 MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

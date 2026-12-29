@@ -1,0 +1,6 @@
+[Unit]
+Description=QEMU guest agent (recguest)
+ConditionPathExists=/dev/virtio-ports/org.qemu.guest_agent.0
+
+[Service]
+ExecStart=/usr/bin/recguest

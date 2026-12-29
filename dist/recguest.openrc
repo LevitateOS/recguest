@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+description="Start the VM guest agent when the machine is a VM with its port"
+
+depend() {
+    need localmount
+    after udev-trigger reclogin
+}
+
+start() {
+    [ -d /sys/class/virtio-ports ] && udevadm settle --timeout=10 --exit-if-exists=/dev/virtio-ports/org.qemu.guest_agent.0
+    [ -e /dev/virtio-ports/org.qemu.guest_agent.0 ] || return 0
+    start-stop-daemon --start --background --make-pidfile --pidfile /run/recguest.pid --stderr-logger "logger -t recguest -p daemon.info" --exec /usr/bin/recguest
+}
+
+stop() {
+    [ -f /run/recguest.pid ] && start-stop-daemon --stop --quiet --pidfile /run/recguest.pid
+    return 0
+}
