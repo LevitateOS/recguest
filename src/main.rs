@@ -59,6 +59,12 @@ impl Write for Port {
 
 /// Open the port: a socket path connects, anything else opens read/write.
 fn open_port(path: &str) -> std::io::Result<Port> {
+    use std::os::unix::fs::FileTypeExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.file_type().is_socket() {
+            return UnixStream::connect(path).map(Port::Unix);
+        }
+    }
     if let Ok(stream) = UnixStream::connect(path) {
         return Ok(Port::Unix(stream));
     }
@@ -172,15 +178,26 @@ fn poweroff() -> Result<(), String> {
     }
 }
 
-fn send(port: &mut Port, out: &mut Vec<u8>, delimited: bool, body: &str) -> std::io::Result<()> {
+fn send(port: &mut Port, out: &mut Vec<u8>, delimited: bool, body: &str) -> std::io::Result<bool> {
     out.clear();
     if delimited {
         out.push(0xFF);
     }
     out.extend_from_slice(body.as_bytes());
     out.push(b'\n');
-    port.write_all(out)?;
-    port.flush()
+    match port.write_all(out).and_then(|()| port.flush()) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(port, Port::File(_))
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::WouldBlock
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn clear_line_buf(buffer: &mut Vec<u8>) {
@@ -223,12 +240,14 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
                 if too_long {
                     too_long = false;
                     clear_line_buf(&mut buffer);
-                    send(
+                    if !send(
                         port,
                         &mut out,
                         false,
                         &reply_err("InvalidParameter", "line too long"),
-                    )?;
+                    )? {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     continue;
                 }
                 let line = String::from_utf8_lossy(&buffer).trim().to_string();
@@ -242,11 +261,13 @@ fn serve(port: &mut Port, dry_run_shutdown: bool) -> std::io::Result<()> {
                         eprintln!("recguest: dry run, not powering off");
                     } else if let Err(e) = poweroff() {
                         eprintln!("recguest: {e}");
-                        send(port, &mut out, false, &reply_err("GenericError", &e))?;
+                        let _ = send(port, &mut out, false, &reply_err("GenericError", &e))?;
                     }
                     continue;
                 }
-                send(port, &mut out, response.delimited, &response.body)?;
+                if !send(port, &mut out, response.delimited, &response.body)? {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             } else if too_long {
                 continue;
             } else if buffer.len() >= MAX_LINE_BYTES {
@@ -276,6 +297,14 @@ fn parse_args() -> Result<Options, String> {
         match arg.as_str() {
             "--port" => {
                 opts.port = args.next().ok_or("--port needs a path")?;
+                opts.explicit_port = true;
+            }
+            s if s.starts_with("--port=") => {
+                let val = &s["--port=".len()..];
+                if val.is_empty() {
+                    return Err("--port needs a path".to_string());
+                }
+                opts.port = val.to_string();
                 opts.explicit_port = true;
             }
             "--dry-run-shutdown" => opts.dry_run_shutdown = true,
